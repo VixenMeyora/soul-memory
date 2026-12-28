@@ -1,0 +1,20 @@
+- insert:
+    - id: soul-memory
+      name: '@local/soul-memory'
+      config:
+        # 五个文件放在 $DSH_HOME/soul-memory（不写死盘符，跟着 DSH_HOME 走）
+        soul:
+          enabled: true
+          order: -2000
+          # 人设是宪法：超了会截断并在提示里警告，实际约 1500 字
+          maxChars: 2500
+        memory:
+          enabled: true
+          order: -1900
+          # 用户画像与记忆各自独立预算，互不挤占
+          userBudget: 2000
+          playbookBudget: 1000
+          memoryBudget: 3000
+          # 占用达到 70% / 90% 时在系统提示与保存结果里提醒整理
+          warnAt: 0.7
+          criticalAt: 0.9
