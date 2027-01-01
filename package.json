@@ -1,9 +1,12 @@
 {
   "name": "@local/soul-memory",
-  "version": "3.0.0",
+  "version": "3.0.1",
   "private": true,
   "type": "module",
   "description": "人格与记忆：SOUL 人设 + 用户画像 + 记忆 + 档案 + 来源索引，一个插件五个文件，自带记忆整理技能",
+  "engines": {
+    "dsh": "^0.4.0-rc.2"
+  },
   "exports": {
     ".": "./index.js",
     "./client": "./client.js"
