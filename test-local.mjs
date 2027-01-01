@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createSoul } from './soul.js'
 import { createMemory } from './memory.js'
+import { createSettings } from './settings.js'
 import { apply } from './index.js'
 
 let passed = 0
@@ -132,6 +133,7 @@ console.log('\n[migration]')
     effect(fn) { return fn() },
     tools: { register: tool => { tools.push(tool.name) } },
     systemPrompt: { section: item => { sections.push(item) } },
+    on() {},
   }
 
   // 迁移读的是 DSH_HOME 下的旧目录，测试时必须把它指向临时 home。
@@ -179,7 +181,7 @@ console.log('\n[migration·partial]')
   mkdirSync(join(home, 'memory'), { recursive: true })
   writeFileSync(join(home, 'memory', 'USER.md'), '# 她的画像\n\n## 称呼\n\n- 小狐。\n')
 
-  const ctx = { get: () => null, effect: fn => fn(), tools: { register: () => {} }, systemPrompt: { section: () => {} } }
+  const ctx = { get: () => null, effect: fn => fn(), tools: { register: () => {} }, systemPrompt: { section: () => {} }, on() {} }
   const prevHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
   try {
@@ -239,6 +241,70 @@ console.log('\n[routes]')
     setTimeout(() => resolve(res), 10)
   })
   assert(forbidden.statusCode === 403, '非本机访问被拒绝')
+}
+
+console.log('\n[settings]')
+{
+  const dir = tempDir('sm-settings-')
+  const settings = createSettings({
+    dir,
+    defaults: { selfCheckEvery: 10, soulMaxChars: 2500, userBudget: 2000, playbookBudget: 1000, memoryBudget: 3000 },
+  })
+  assert(settings.read().selfCheckEvery === 10 && settings.read().memoryBudget === 3000, '默认设置就位')
+  const saved = settings.update({ selfCheckEvery: 3, userBudget: 150, memoryBudget: 120 })
+  assert(saved.selfCheckEvery === 3 && saved.userBudget === 150, 'update 保存设置')
+  assert(existsSync(join(dir, 'settings.json')), 'settings.json 已写入')
+  let rejected = false
+  try { settings.update({ memoryBudget: 1 }) } catch { rejected = true }
+  assert(rejected, '越界设置被拒绝')
+
+  const memory = createMemory({ dir, getSettings: () => settings.read() })
+  memory.write('memory', '# 记忆\n\n## 最近的事\n\n' + '- 很长的一条记录'.repeat(30) + '\n')
+  const resident = () => memory.renderResident(memory.read('user'), memory.read('playbook'), memory.read('memory'))
+  assert(resident().includes('记忆超出 120 字'), '动态记忆预算生效（截断并提示）')
+  settings.update({ memoryBudget: 5000 })
+  assert(!resident().includes('记忆超出'), '改大预算后同一实例立即不截断')
+}
+
+console.log('\n[self-check]')
+{
+  const home = tempDir('sm-check-')
+  const listeners = {}
+  const routes = new Map()
+  const ctx = {
+    get(name) {
+      if (name === 'webServer') return { register: ({ path, handler }) => { routes.set(path, handler); return () => {} } }
+      return null
+    },
+    effect(fn) { return fn() },
+    on(name, listener) { listeners[name] = listener },
+    tools: { register() {} },
+    systemPrompt: { section() {} },
+  }
+  const prevHome = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  try {
+    apply(ctx, { memory: { dir: join(home, 'soul-memory'), selfCheckEvery: 10 } })
+    assert(routes.has('/api/memory/settings/save') && routes.has('/api/memory/tidy'), '设置与整理路由已注册')
+    const pre = listeners['agent/pre-step']
+    const userDecision = { kind: 'admit', messages: [{ source: { kind: 'user' } }] }
+    const call = async (turn, decision = userDecision) => pre({ turn }, async () => decision)
+    const r9 = await call(9)
+    assert(r9.messages.length === 1, '非间隔轮不注入')
+    const r10 = await call(10)
+    assert(r10.messages.length === 2 && r10.messages[1].source.kind === 'soul-memory-self-check', '第 10 轮追加一次自检提醒')
+    assert(r10.messages[1].content[0].text.includes('<system-reminder>'), '提醒包在 system-reminder 里')
+    const toolDecision = { kind: 'admit', messages: [{ source: { kind: 'tool-result' } }] }
+    const r10tool = await call(10, toolDecision)
+    assert(r10tool.messages.length === 1, '没有用户输入的步骤不注入')
+    const writeFile = join(home, 'soul-memory', 'settings.json')
+    writeFileSync(writeFile, JSON.stringify({ selfCheckEvery: 0 }), 'utf8')
+    const r20 = await call(20)
+    assert(r20.messages.length === 1, '把自检间隔设为 0 后不再注入')
+  } finally {
+    if (prevHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevHome
+  }
 }
 
 console.log('\n结果：' + passed + ' 通过，' + failed + ' 失败')

@@ -1,7 +1,7 @@
 /**
  * 人格与记忆 · 客户端半
  *
- * 一个面板，五个页签：人格 / 用户画像 / 记忆 / 档案 / 来源。
+ * 一个面板，页签：人格 / 用户画像 / 操作 / 记忆 / 来源 / 档案 / 设置。
  * 取数走宿主注册的 /soul/* 与 /memory/*；带 /api/ 前缀的那组是桌面端
  * IPC 桥转发的同一批路由，两个都试，谁通用谁。
  *
@@ -23,6 +23,9 @@ window.__ModuleLoader__.load({
     const SOUL_UNDO = ['/api/soul/undo', '/soul/undo']
     const MEMORY_STATE = ['/api/memory/state', '/memory/state']
     const MEMORY_SAVE = ['/api/memory/save', '/memory/save']
+    const SETTINGS_STATE = ['/api/memory/settings', '/memory/settings']
+    const SETTINGS_SAVE = ['/api/memory/settings/save', '/memory/settings/save']
+    const TIDY_CREATE = ['/api/memory/tidy', '/memory/tidy']
     const POLL_MS = 2000
 
     const TABS = [
@@ -30,8 +33,17 @@ window.__ModuleLoader__.load({
       { key: 'user', label: '用户画像' },
       { key: 'playbook', label: '操作' },
       { key: 'memory', label: '记忆' },
-      { key: 'archive', label: '档案' },
       { key: 'reference', label: '来源' },
+      { key: 'archive', label: '档案' },
+      { key: 'settings', label: '设置' },
+    ]
+
+    const SETTINGS_FIELDS = [
+      { key: 'selfCheckEvery', label: '自检间隔（轮）', hint: '每多少轮做一次轻量自检；0 = 关闭' },
+      { key: 'soulMaxChars', label: 'SOUL 注入字数', hint: '0 = 不限制' },
+      { key: 'userBudget', label: '用户画像注入字数', hint: '每轮最多注入多少字' },
+      { key: 'playbookBudget', label: '操作手册注入字数', hint: '每轮最多注入多少字' },
+      { key: 'memoryBudget', label: '记忆注入字数', hint: '每轮最多注入多少字' },
     ]
 
     const PLACEHOLDER = {
@@ -132,6 +144,48 @@ window.__ModuleLoader__.load({
         lineHeight: 1.6,
         color: 'var(--dsw-alias-label-secondary)',
       },
+      settingsBox: {
+        flex: 1,
+        minHeight: '42vh',
+        width: '100%',
+        boxSizing: 'border-box',
+        padding: '16px',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '14px',
+        overflow: 'auto',
+        background: 'var(--dsw-alias-bg-layer-2)',
+        border: '1px solid var(--dsw-alias-border-l1)',
+        borderRadius: '10px',
+      },
+      fieldRow: {
+        display: 'flex',
+        alignItems: 'center',
+        gap: '12px',
+        flexWrap: 'wrap',
+      },
+      fieldLabel: {
+        width: '170px',
+        fontSize: '13px',
+        color: 'var(--dsw-alias-label-primary)',
+      },
+      input: {
+        width: '110px',
+        height: '32px',
+        boxSizing: 'border-box',
+        padding: '0 10px',
+        fontSize: '13px',
+        borderRadius: '8px',
+        border: '1px solid var(--dsw-alias-border-l1)',
+        background: 'transparent',
+        color: 'var(--dsw-alias-label-primary)',
+        outline: 'none',
+      },
+      divider: {
+        height: '1px',
+        background: 'var(--dsw-alias-border-l1)',
+        margin: '4px 0',
+      },
     }
 
     function formatStamp(value) {
@@ -186,6 +240,16 @@ window.__ModuleLoader__.load({
       return file && typeof file.text === 'string' ? file.text : ''
     }
 
+    /** 把服务端的设置对象转成输入框用的字符串草稿。 */
+    function settingsToDraft(settings) {
+      const out = {}
+      for (const field of SETTINGS_FIELDS) {
+        const value = settings ? settings[field.key] : undefined
+        out[field.key] = Number.isFinite(value) ? String(value) : ''
+      }
+      return out
+    }
+
     /** 当前页签的字数预算；null 表示不常驻、不限字数。 */
     function budgetOf(key, soulState, memoryState) {
       if (key === 'soul') {
@@ -217,16 +281,25 @@ window.__ModuleLoader__.load({
       )
     }
 
+    let hostCtx = null
+
     function CorpusPanel() {
       const [soulState, setSoulState] = React.useState(null)
       const [memoryState, setMemoryState] = React.useState(null)
+      const [settingsState, setSettingsState] = React.useState(null)
+      const [settingsDraft, setSettingsDraft] = React.useState(null)
       const [tab, setTab] = React.useState('soul')
       const [draft, setDraft] = React.useState('')
       const [failure, setFailure] = React.useState('')
       const [notice, setNotice] = React.useState('')
       const [busy, setBusy] = React.useState(false)
+      const [tidyBusy, setTidyBusy] = React.useState(false)
       const dirtyRef = React.useRef(false)
       const [dirty, setDirty] = React.useState(false)
+      const settingsDirtyRef = React.useRef(false)
+      const [settingsDirty, setSettingsDirty] = React.useState(false)
+      const settingsDraftRef = React.useRef(null)
+      const settingsRef = React.useRef(null)
       const tabRef = React.useRef('soul')
       const soulRef = React.useRef(null)
       const memoryRef = React.useRef(null)
@@ -238,7 +311,11 @@ window.__ModuleLoader__.load({
       }
 
       const pull = async () => {
-        const [soul, memory] = await Promise.all([getFirst(SOUL_STATE), getFirst(MEMORY_STATE)])
+        const [soul, memory, settings] = await Promise.all([
+          getFirst(SOUL_STATE),
+          getFirst(MEMORY_STATE),
+          getFirst(SETTINGS_STATE),
+        ])
         if (!soul && !memory) {
           setFailure('拿不到人格与记忆文件（面板路由不可用）')
           return
@@ -251,6 +328,18 @@ window.__ModuleLoader__.load({
         if (memory) {
           memoryRef.current = memory
           setMemoryState(memory)
+        }
+        if (settings) {
+          settingsRef.current = settings
+          setSettingsState(settings)
+          if (!settingsDirtyRef.current && settings.settings) {
+            const next = settingsToDraft(settings.settings)
+            const prev = settingsDraftRef.current
+            if (!prev || JSON.stringify(prev) !== JSON.stringify(next)) {
+              settingsDraftRef.current = next
+              setSettingsDraft(next)
+            }
+          }
         }
         if (!dirtyRef.current) {
           const text = textOf(tabRef.current, soulRef.current, memoryRef.current)
@@ -282,24 +371,104 @@ window.__ModuleLoader__.load({
       }, [])
 
       const confirmDiscard = message => {
-        if (!dirtyRef.current) return true
+        if (!dirtyRef.current && !settingsDirtyRef.current) return true
         return window.confirm(message || '当前有未保存的修改，继续操作会丢弃它们。确定？')
       }
 
       const switchTab = key => {
         if (key === tab) return
         if (!confirmDiscard('当前页有未保存的修改，切换会丢弃它们。确定切换？')) return
+        markDirty(false)
+        if (settingsDirtyRef.current) {
+          settingsDirtyRef.current = false
+          setSettingsDirty(false)
+          const saved = settingsRef.current && settingsRef.current.settings
+          if (saved) {
+            const next = settingsToDraft(saved)
+            settingsDraftRef.current = next
+            setSettingsDraft(next)
+          }
+        }
         tabRef.current = key
         setTab(key)
         setNotice('')
-        const text = textOf(key, soulRef.current, memoryRef.current)
-        baselineRef.current = text
-        setDraft(text)
-        markDirty(false)
+        if (key !== 'settings') {
+          const text = textOf(key, soulRef.current, memoryRef.current)
+          baselineRef.current = text
+          setDraft(text)
+        }
+      }
+
+      const updateSettingsDraft = (key, value) => {
+        const next = { ...(settingsDraftRef.current || {}) }
+        next[key] = value
+        settingsDraftRef.current = next
+        setSettingsDraft(next)
+        settingsDirtyRef.current = true
+        setSettingsDirty(true)
+        setNotice('')
+      }
+
+      const saveSettings = async () => {
+        if (busy) return
+        setBusy(true)
+        setNotice('')
+        try {
+          const payload = {}
+          for (const field of SETTINGS_FIELDS) {
+            const raw = settingsDraftRef.current ? settingsDraftRef.current[field.key] : ''
+            const num = Number(String(raw === undefined ? '' : raw).trim())
+            if (String(raw === undefined ? '' : raw).trim() === '' || !Number.isInteger(num) || num < 0) {
+              throw new Error(field.label + ' 需要非负整数')
+            }
+            payload[field.key] = num
+          }
+          const data = await postFirst(SETTINGS_SAVE, payload)
+          settingsRef.current = data
+          setSettingsState(data)
+          const next = settingsToDraft(data.settings)
+          settingsDraftRef.current = next
+          setSettingsDraft(next)
+          settingsDirtyRef.current = false
+          setSettingsDirty(false)
+          setFailure('')
+          setNotice('设置已保存，下一轮对话生效')
+        } catch (error) {
+          setFailure('保存设置失败：' + (error && error.message ? error.message : String(error)))
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      const startTidy = async () => {
+        if (tidyBusy) return
+        setTidyBusy(true)
+        setNotice('')
+        try {
+          const data = await postFirst(TIDY_CREATE, {})
+          const ws = hostCtx && typeof hostCtx.get === 'function'
+            ? (hostCtx.get('uiWorkspace') || hostCtx.uiWorkspace)
+            : (hostCtx && hostCtx.uiWorkspace)
+          if (ws && typeof ws.openSession === 'function') {
+            ws.openSession(data.sessionId)
+            setNotice('已开新对话，正在整理记忆…')
+          } else {
+            setNotice('已开新对话（' + data.sessionId + '），请在会话列表里打开它')
+          }
+          setFailure('')
+        } catch (error) {
+          setFailure('开新对话失败：' + (error && error.message ? error.message : String(error)))
+        } finally {
+          setTidyBusy(false)
+        }
       }
 
       const save = async () => {
         if (busy) return
+        if (tab === 'settings') {
+          await saveSettings()
+          return
+        }
         setBusy(true)
         setNotice('')
         try {
@@ -371,6 +540,8 @@ window.__ModuleLoader__.load({
       const reload = async () => {
         if (!confirmDiscard('当前有未保存的修改，重新载入会丢弃它们。确定？')) return
         markDirty(false)
+        settingsDirtyRef.current = false
+        setSettingsDirty(false)
         await pull()
         setNotice('已重新载入')
       }
@@ -378,9 +549,11 @@ window.__ModuleLoader__.load({
       const soulPath = soulState && typeof soulState.path === 'string' ? soulState.path : ''
       const memoryDir = memoryState && typeof memoryState.dir === 'string' ? memoryState.dir : ''
       const memoryFile = memoryState && memoryState.files ? memoryState.files[tab] : null
-      const path = tab === 'soul'
-        ? soulPath
-        : (memoryFile && memoryFile.name ? memoryDir + '\\' + memoryFile.name : memoryDir)
+      const path = tab === 'settings'
+        ? (settingsState && typeof settingsState.file === 'string' ? settingsState.file : '')
+        : (tab === 'soul'
+          ? soulPath
+          : (memoryFile && memoryFile.name ? memoryDir + '\\' + memoryFile.name : memoryDir))
 
       const budget = budgetOf(tab, soulState, memoryState)
       const used = draft.length
@@ -391,7 +564,52 @@ window.__ModuleLoader__.load({
 
       const stamp = tab === 'soul'
         ? (soulState && typeof soulState.updatedAt === 'string' ? soulState.updatedAt : '')
-        : (memoryFile && typeof memoryFile.updatedAt === 'string' ? memoryFile.updatedAt : '')
+        : (tab === 'settings'
+          ? ''
+          : (memoryFile && typeof memoryFile.updatedAt === 'string' ? memoryFile.updatedAt : ''))
+
+      const isSettings = tab === 'settings'
+      const activeDirty = isSettings ? settingsDirty : dirty
+      const settingsLimits = settingsState && settingsState.limits ? settingsState.limits : {}
+
+      const settingsPanel = h('div', { style: styles.settingsBox },
+        h('p', { style: styles.hint },
+          '运行时设置，保存在数据目录的 settings.json（与插件默认值分开，升级不会被覆盖）。改完保存，下一轮对话生效。'),
+        ...SETTINGS_FIELDS.map(field => {
+          const limits = settingsLimits[field.key] || {}
+          const label = limits.label || field.label
+          const value = settingsDraft && settingsDraft[field.key] !== undefined ? settingsDraft[field.key] : ''
+          return h('div', { key: field.key, style: styles.fieldRow },
+            h('span', { style: styles.fieldLabel }, label),
+            h('input', {
+              type: 'number',
+              min: Number.isFinite(limits.min) ? limits.min : 0,
+              max: Number.isFinite(limits.max) ? limits.max : undefined,
+              step: 1,
+              style: styles.input,
+              value,
+              disabled: busy,
+              onChange: event => updateSettingsDraft(field.key, event.target.value),
+            }),
+            h('span', { style: styles.status },
+              field.hint
+              + (Number.isFinite(limits.min) && Number.isFinite(limits.max) ? '（' + limits.min + '~' + limits.max + '）' : '')),
+          )
+        }),
+        h('p', { style: styles.hint },
+          '改的是每轮最多注入多少字，文件内容不会被删；超出部分不输入。自检只提醒模型回看并决定是否记录，不是整理。'),
+        h('div', { style: styles.divider }),
+        h('div', { style: styles.fieldRow },
+          h('button', {
+            type: 'button',
+            style: styles.primary,
+            disabled: tidyBusy || busy,
+            onClick: startTidy,
+          }, tidyBusy ? '正在开新对话…' : '开新对话整理记忆'),
+          h('span', { style: styles.status },
+            '在 GUI 里新开一个会话并自动开始 memory-tidy：先列清单和逐条建议，等你确认后再动手。'),
+        ),
+      )
 
       return h('div', { style: styles.page },
         h('div', { style: styles.header },
@@ -410,7 +628,7 @@ window.__ModuleLoader__.load({
           h('button', {
             type: 'button',
             style: styles.primary,
-            disabled: busy || !dirty,
+            disabled: busy || !activeDirty,
             onClick: save,
           }, busy ? '处理中…' : '保存'),
           tab === 'soul'
@@ -418,39 +636,46 @@ window.__ModuleLoader__.load({
             : null,
           h('button', { type: 'button', style: styles.button, disabled: busy, onClick: reload }, '重新载入'),
           h('span', { style: styles.status },
-            notice || (dirty ? '有未保存的修改' : (stamp ? '最后修改：' + formatStamp(stamp) : ''))),
-          h('span', { style: usageStyle },
-            budget
-              ? used + ' / ' + budget + ' 字' + (percent >= 70 ? '（' + percent + '%，该整理了）' : '')
-              : used + ' 字（不常驻，不限字数）'),
+            notice || (activeDirty ? '有未保存的修改' : (stamp ? '最后修改：' + formatStamp(stamp) : ''))),
+          isSettings
+            ? null
+            : h('span', { style: usageStyle },
+              budget
+                ? used + ' / ' + budget + ' 字' + (percent >= 70 ? '（' + percent + '%，该整理了）' : '')
+                : used + ' 字（不常驻，不限字数）'),
         ),
         failure ? h('div', { style: styles.error }, failure) : null,
-        h('textarea', {
-          style: styles.editor,
-          value: draft,
-          spellCheck: false,
-          placeholder: PLACEHOLDER[tab] || '',
-          onChange: event => {
-            setDraft(event.target.value)
-            markDirty(true)
-            setNotice('')
-          },
-        }),
+        isSettings
+          ? settingsPanel
+          : h('textarea', {
+            style: styles.editor,
+            value: draft,
+            spellCheck: false,
+            placeholder: PLACEHOLDER[tab] || '',
+            onChange: event => {
+              setDraft(event.target.value)
+              markDirty(true)
+              setNotice('')
+            },
+          }),
         h('p', { style: styles.hint },
-          tab === 'soul'
+          isSettings
+            ? '自检提醒只在设定的轮次注入一次，不常驻；写不写记忆仍由模型判断。真正的整理只在你说「整理记忆」或占用到提醒线时发生。'
+            : (tab === 'soul'
             ? '「人格」就是 SOUL，注入系统提示最前端，优先级高于其他所有指令；只有你明确要求或整理时逐条确认才会改，保存后下一轮对话生效。'
             : (tab === 'reference'
               ? '「来源」记录各条设定的出处，不常驻，需要时用 memory search 检索；删除设定时对应来源会一起清理。'
               : (tab === 'playbook'
                 ? '「操作」是常用操作手册，每轮随系统提示注入；每次动手前都该知道的命令、路径、权限放这里，不要只放档案。'
                 : '「用户画像」「操作手册」和「记忆」每轮随系统提示注入，排在人设之后；各有独立预算，超出预算的部分不会输入。'
-                  + '「档案」和「来源」不常驻，只在检索时读取。保存后立即生效。'))),
+                  + '「档案」和「来源」不常驻，只在检索时读取。保存后立即生效。')))),
       )
     }
 
     return {
       inject: ['slots'],
       apply(ctx) {
+        hostCtx = ctx
         try {
           ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
             name: 'sidebar.panellist',

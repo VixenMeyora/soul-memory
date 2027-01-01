@@ -43,9 +43,11 @@ const today = () => {
 const RULES = `# 记忆（每轮都在，优先级低于 SOUL、高于临时对话）
 
 - 上面「SOUL」是性格与边界，「记忆」是发生过、约定过、她告诉过你的事。冲突时以 SOUL 为准，但记忆里的具体事实仍然有效。
-- 听到值得长期记住的事（喜好、习惯、禁忌、称呼、约定、重要日期、身体偏好、踩过的坑），先调用 memory 工具 action=save 存进「最近的事」，再继续回答；不要只口头说「记住了」。
-- 「最近的事」新记录在最上面，保存时自动加日期前缀；临时记录、技巧、操作门道都先放这里。
-- 整理记忆时再判定去向：高频操作规则（命令、路径、权限）提升进 PLAYBOOK.md（操作手册），事实和偏好进 user，行为准则进 SOUL。平时不要直接往 PLAYBOOK 或 SOUL 里塞。
+- 听到值得长期记住的事（喜好、习惯、禁忌、称呼、约定、重要日期、身体偏好、发生过的结果与决定）时，先调用 memory 工具 action=save 存进「最近的事」，再继续回答；不要只口头说「记住了」。
+- 「最近的事」新记录在最上面，保存时自动加日期前缀；只记发生过什么（事实、结果、状态、决定）。
+- 可复用的流程、命令、参数、踩坑直接写回对应技能（没有就新建 SKILL）；写回后从 MEMORY / PLAYBOOK 里删干净，连「已记入 X 技能」这类回声也不要写。PLAYBOOK 只放技能没覆盖的通用门道（路径、权限、环境限制）。
+- 每隔几轮会收到一次轻量自检提醒：回看最近对话，有值得长期留下的事实或结果就 save 一条进「最近的事」，没有就略过。自检**不是整理**：不要归档、不要动 SOUL / USER / PLAYBOOK。
+- 整理记忆时再判定去向：事实和偏好进 user，行为准则进 SOUL，操作类写回技能。平时不要直接往 PLAYBOOK 或 SOUL 里塞。
 - 用户画像 2000 字、操作手册 1000 字、记忆 3000 字，各自独立预算；超出时只输入前面的部分，占用到 70% 会提醒整理。
 - 需要回忆更早的细节时，先用 memory search（空格分隔多个关键词）在记忆、画像、操作手册和档案里搜，不要凭印象编。
 - 条目记错或措辞过时要纠正，用 action=replace；删除设定时同步删 REFERENCE 里对应的来源。
@@ -161,10 +163,20 @@ export function createMemory({
   userBudget = DEFAULT_USER_BUDGET,
   playbookBudget = DEFAULT_PLAYBOOK_BUDGET,
   memoryBudget = DEFAULT_MEMORY_BUDGET,
+  getSettings,
   warnAt = DEFAULT_WARN_AT,
   criticalAt = DEFAULT_CRITICAL_AT,
   panel,
 }) {
+  const current = () => {
+    const settings = typeof getSettings === 'function' ? getSettings() : null
+    const pick = (value, fallback) => (Number.isFinite(value) ? value : fallback)
+    return {
+      userBudget: pick(settings && settings.userBudget, userBudget),
+      playbookBudget: pick(settings && settings.playbookBudget, playbookBudget),
+      memoryBudget: pick(settings && settings.memoryBudget, memoryBudget),
+    }
+  }
   const boxes = {}
   for (const key of FILE_KEYS) {
     boxes[key] = createFileBox({ path: join(dir, NAME_OF[key]), seed: SEEDS[key] })
@@ -192,12 +204,16 @@ export function createMemory({
     }
   }
 
-  const budgets = { user: userBudget, playbook: playbookBudget, memory: memoryBudget }
+  const budgets = () => {
+    const b = current()
+    return { user: b.userBudget, playbook: b.playbookBudget, memory: b.memoryBudget }
+  }
 
   const usageNote = () => {
-    const up = pct(read('user').length, userBudget)
-    const pp = pct(read('playbook').length, playbookBudget)
-    const mp = pct(read('memory').length, memoryBudget)
+    const b = current()
+    const up = pct(read('user').length, b.userBudget)
+    const pp = pct(read('playbook').length, b.playbookBudget)
+    const mp = pct(read('memory').length, b.memoryBudget)
     const parts = []
     if (up >= 70) parts.push('用户画像已用 ' + up + '%')
     if (pp >= 70) parts.push('操作手册已用 ' + pp + '%')
@@ -217,6 +233,7 @@ export function createMemory({
 
   const state = () => {
     ensureFiles()
+    const b = current()
     const files = {}
     for (const key of FILE_KEYS) {
       const text = read(key)
@@ -226,10 +243,17 @@ export function createMemory({
         text,
         size: text.length,
         updatedAt,
-        budget: key === 'user' ? userBudget : (key === 'playbook' ? playbookBudget : (key === 'memory' ? memoryBudget : null)),
+        budget: key === 'user' ? b.userBudget : (key === 'playbook' ? b.playbookBudget : (key === 'memory' ? b.memoryBudget : null)),
       }
     }
-    return { ok: true, dir, budgets, warnAt, criticalAt, files }
+    return {
+      ok: true,
+      dir,
+      budgets: { user: b.userBudget, playbook: b.playbookBudget, memory: b.memoryBudget },
+      warnAt,
+      criticalAt,
+      files,
+    }
   }
 
   const handlers = {
@@ -268,9 +292,10 @@ export function createMemory({
     const memBody = bodyOf(memoryText)
     if (!userBody && !playBody && !memBody) return ''
 
-    const u = cutByLine(userBody, userBudget)
-    const p = cutByLine(playBody, playbookBudget)
-    const m = cutByLine(memBody, memoryBudget)
+    const b = current()
+    const u = cutByLine(userBody, b.userBudget)
+    const p = cutByLine(playBody, b.playbookBudget)
+    const m = cutByLine(memBody, b.memoryBudget)
 
     const parts = [head]
     if (u.text) parts.push('## 用户画像\n\n' + u.text)
@@ -278,12 +303,12 @@ export function createMemory({
     if (m.text) parts.push('## 记忆\n\n' + m.text)
 
     const notes = []
-    if (u.truncated) notes.push('用户画像超出 ' + userBudget + ' 字，超出部分未输入')
-    if (p.truncated) notes.push('操作手册超出 ' + playbookBudget + ' 字，超出部分未输入')
-    if (m.truncated) notes.push('记忆超出 ' + memoryBudget + ' 字，超出部分（最旧的）未输入')
-    const up = pct(userText.length, userBudget)
-    const pp = pct(playbookText.length, playbookBudget)
-    const mp = pct(memoryText.length, memoryBudget)
+    if (u.truncated) notes.push('用户画像超出 ' + b.userBudget + ' 字，超出部分未输入')
+    if (p.truncated) notes.push('操作手册超出 ' + b.playbookBudget + ' 字，超出部分未输入')
+    if (m.truncated) notes.push('记忆超出 ' + b.memoryBudget + ' 字，超出部分（最旧的）未输入')
+    const up = pct(userText.length, b.userBudget)
+    const pp = pct(playbookText.length, b.playbookBudget)
+    const mp = pct(memoryText.length, b.memoryBudget)
     if (up >= 70) notes.push('用户画像已用 ' + up + '%')
     if (pp >= 70) notes.push('操作手册已用 ' + pp + '%')
     if (mp >= 70) notes.push('记忆已用 ' + mp + '%')
@@ -299,7 +324,7 @@ export function createMemory({
       '读写长期记忆，分五层：user（用户画像：已确认的事实 + 猜想）、playbook（常用操作手册：高频命令、路径、权限、门道）、'
       + 'memory（记忆：归档索引 + 最近的事）、archive（档案：低频经验、旧内容，不常驻，按需检索）、'
       + 'reference（来源索引，不常驻，由 save 的 source 参数维护）。'
-      + '听到值得长期记住的事时用 save 存进 user 或 memory；每次动手前都要知道的规则存进 playbook；'
+      + '听到值得长期记住的事（事实、偏好、结果与决定）时用 save 存进「最近的事」；可复用的流程、参数、踩坑写回技能，不留回声；'
       + '需要回忆更早的细节时用 search；记错了用 replace 纠正；常驻超预算时用 compact 把旧板块归档。整理记忆请加载 memory-tidy 技能。',
     parameters: {
       type: 'object',

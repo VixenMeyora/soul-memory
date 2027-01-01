@@ -17,6 +17,7 @@ $DSH_HOME/soul-memory/
   MEMORY.md      记忆：## 归档索引、## 最近的事（新的在上）
   ARCHIVE.md     档案：低频经验、旧内容，不常驻
   REFERENCE.md   来源索引：SOUL / USER / PLAYBOOK / ARCHIVE 条目的出处
+  settings.json  运行时设置：自检间隔与各块注入字数（面板「设置」页签保存，可选；不存在时用默认值）
   SOUL.md.history.json   人设撤销历史（最近 50 次）
   .history.json          其余五份文件的修改历史（最近 100 次）
 ```
@@ -54,8 +55,27 @@ $DSH_HOME/soul-memory/
 ## 内置技能
 
 `memory-tidy`：整理记忆的完整流程（列清单 → 逐条建议 → 用户确认 → 执行 → 重新统计）。
-判定里专门有一条：**每次做某类任务都要知道的操作规则（命令、路径、权限）进 PLAYBOOK，不要只放档案**。
+判定里专门有一条：**可复用的流程、命令、参数、踩坑（「某类活怎么干」）写回技能，不留回声**；PLAYBOOK 只收技能没覆盖的通用门道（路径、权限、环境限制）。
 技能跟插件一起发布，注册在 `ctx.get('skills')`。
+
+## 运行时设置与周期自检
+
+面板「设置」页签改的是数据目录 `settings.json`（与 `cordis.patch.yml` 的默认值分离，升级不会被覆盖）：
+
+| 设置项 | 默认 | 说明 |
+|---|---|---|
+| 自检间隔（轮） | `10` | 每多少轮做一次轻量自检；`0` 关闭 |
+| SOUL 注入字数 | `2500` | `0` 表示不限制 |
+| 用户画像注入字数 | `2000` | 每轮最多注入多少字 |
+| 操作手册注入字数 | `1000` | 每轮最多注入多少字 |
+| 记忆注入字数 | `3000` | 每轮最多注入多少字 |
+
+- 改的是「最多注入多少字」，文件内容不会被删；超出部分不输入，面板照旧显示占用百分比。保存后下一轮生效。
+- **周期自检**：监听 `agent/pre-step`，在 `turn % 自检间隔 === 0` 且该步带用户输入时，追加一条一次性的 `<system-reminder>`，只提醒模型回看最近对话、有值得长期留下的事实或结果就 `save` 一条，没有就略过。不自动写、不弹窗、不常驻；**自检不是整理**，提醒里明确不要归档、不要动 SOUL / USER / PLAYBOOK。
+- 真正的整理仍由用户说「整理记忆」或占用到 70% 提醒线触发（`memory-tidy` 流程）。
+- **「开新对话整理记忆」按钮**：`POST /api/memory/tidy`（或 `/memory/tidy`）→ 宿主 `sessionController.create({})` 新开会话并 `prompt` 一条开始指令 → 面板用 `uiWorkspace.openSession(sessionId)` 打开它。新会话自动按 `memory-tidy` 流程先列清单、等确认。
+
+面板路由：`GET /api/memory/settings`、`POST /api/memory/settings/save`、`POST /api/memory/tidy`（均有 `/memory/...` 无 `/api` 变体）。
 
 ## 面板
 
@@ -86,6 +106,7 @@ $DSH_HOME/soul-memory/
 | `memory.memoryBudget` | `3000` | MEMORY.md 常驻预算 |
 | `memory.warnAt` | `0.7` | 占用提醒线 |
 | `memory.criticalAt` | `0.9` | 占用告警线 |
+| `memory.selfCheckEvery` | `10` | 自检间隔默认值；运行时可被 `settings.json` 覆盖，`0` 关闭 |
 | `memory.dir` | `$DSH_HOME/soul-memory` | 六份文件的目录 |
 
 ## 测试

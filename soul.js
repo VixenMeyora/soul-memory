@@ -46,7 +46,7 @@ const PRIORITY_TEXT = `# SOUL（最高优先级）
 
 ## 记忆维护（记录与整理）
 
-- 平时听到值得长期记住的信息（称呼、偏好、习惯、禁忌、约定、事实、踩过的坑），先调用 memory 工具存进「最近的事」；不要直接改 SOUL 或 PLAYBOOK，整理记忆时再判定去向。
+- 平时听到值得长期记住的信息（称呼、偏好、习惯、禁忌、约定、事实、发生过的结果），先调用 memory 工具存进「最近的事」；可复用的流程、参数、踩坑直接回写技能，记忆不留回声；不要直接改 SOUL 或 PLAYBOOK，整理记忆时再逐条判定去向。
 - SOUL 是用户亲自写的宪法：只有用户明确要求修改，或整理记忆时用户逐条确认，才能改动 SOUL。
 - 只记录长期有效的事实，一条一句，尽量用用户的原话；一次性任务、临时上下文、敏感信息不记。
 - 同类信息已存在时更新它而不是重复追加；用户纠正旧设定时用 remove / replace 纠正，并同步 REFERENCE 里的来源。
@@ -54,9 +54,13 @@ const PRIORITY_TEXT = `# SOUL（最高优先级）
 - 若 SOUL 内容为空，先按用户本轮的要求建立初始 SOUL，再正常回答。
 `
 
-export function createSoul({ file, order = DEFAULT_ORDER, maxChars = DEFAULT_MAX_CHARS, panel, onSource }) {
+export function createSoul({ file, order = DEFAULT_ORDER, maxChars = DEFAULT_MAX_CHARS, getMaxChars, panel, onSource }) {
   const box = createFileBox({ path: file, seed: SEED })
   const history = createHistory({ path: file + '.history.json', limit: HISTORY_LIMIT })
+  const currentMaxChars = () => {
+    const value = typeof getMaxChars === 'function' ? getMaxChars() : maxChars
+    return Number.isFinite(value) ? value : maxChars
+  }
 
   // 插件一加载就把文件备好，面板打开时不会看到空荡荡的「新建」状态。
   box.ensure()
@@ -76,8 +80,9 @@ export function createSoul({ file, order = DEFAULT_ORDER, maxChars = DEFAULT_MAX
 
   const render = () => {
     const body = bodyOf(read())
-    if (maxChars > 0 && body.length > maxChars) {
-      return body.slice(0, maxChars) + '\n\n…（SOUL 内容超出长度上限，已截断，请精简）'
+    const limit = currentMaxChars()
+    if (limit > 0 && body.length > limit) {
+      return body.slice(0, limit) + '\n\n…（SOUL 内容超出长度上限，已截断，请精简）'
     }
     return body
   }
@@ -121,7 +126,7 @@ export function createSoul({ file, order = DEFAULT_ORDER, maxChars = DEFAULT_MAX
   const state = () => {
     const text = read()
     const { updatedAt, size } = box.info()
-    return { ok: true, path: file, text, updatedAt, size: size || text.length, maxChars }
+    return { ok: true, path: file, text, updatedAt, size: size || text.length, maxChars: currentMaxChars() }
   }
 
   const handlers = {

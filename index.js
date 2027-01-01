@@ -11,6 +11,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { randomUUID } from 'node:crypto'
 import { createSoul, DEFAULT_ORDER as SOUL_ORDER, DEFAULT_MAX_CHARS } from './soul.js'
 import {
   createMemory,
@@ -21,7 +22,8 @@ import {
   DEFAULT_WARN_AT,
   DEFAULT_CRITICAL_AT,
 } from './memory.js'
-import { sendJson } from './http.js'
+import { sendJson, readBody, guardLoopback } from './http.js'
+import { createSettings, SETTING_LIMITS, SETTING_FIELDS, DEFAULT_SELF_CHECK_EVERY } from './settings.js'
 import { parseSections, joinSections } from './md.js'
 
 export const inject = ['tools', 'systemPrompt', 'webServer']
@@ -45,6 +47,27 @@ function pickNumber(candidates, fallback) {
     if (Number.isFinite(value) && value > 0) return value
   }
   return fallback
+}
+
+function pickNonNegative(candidates, fallback) {
+  for (const value of candidates) {
+    if (Number.isInteger(value) && value >= 0) return value
+  }
+  return fallback
+}
+
+const SELF_CHECK_KIND = 'soul-memory-self-check'
+const SELF_CHECK_TEXT = '本轮做一次轻量自检：回看最近对话，有值得长期留下的事实或结果，就调用 memory 工具 action=save 存一条进「最近的事」；没有就略过。操作类经验写回技能、记忆不留回声。不要整理、不要归档、不要动 SOUL / USER / PLAYBOOK。'
+const TIDY_PROMPT = '请加载 memory-tidy 技能，整理长期记忆：先统计各文件字数与占用，把「最近的事」等条目编号列出来，逐条给出建议去向和理由，等我确认后再动手。在这一步不要修改任何文件。'
+
+/** 与宿主 createUserMessage 结构一致：一条带稳定 id 的 user 角色注入消息，source 标明是本插件。 */
+function selfCheckMessage(text) {
+  return {
+    id: randomUUID(),
+    role: 'user',
+    content: [{ type: 'text', text: '<system-reminder>\n' + text + '\n</system-reminder>' }],
+    source: { kind: SELF_CHECK_KIND, form: 'snapshot', sections: [{ name: 'self-check', text }] },
+  }
 }
 
 /** 本地日期 YYYY-MM-DD。 */
@@ -224,24 +247,143 @@ export function apply(ctx, config = {}) {
   const memoryBudget = pickNumber([memorySettings.memoryBudget], DEFAULT_MEMORY_BUDGET)
   const warnAt = pickNumber([memorySettings.warnAt], DEFAULT_WARN_AT)
   const criticalAt = pickNumber([memorySettings.criticalAt], DEFAULT_CRITICAL_AT)
+  const selfCheckEveryDefault = pickNonNegative(
+    [memorySettings.selfCheckEvery, settings.selfCheckEvery],
+    DEFAULT_SELF_CHECK_EVERY,
+  )
 
   // 先把旧数据搬过来，再建两个域。
   migrateLegacy({ dir, home })
 
+  const runtimeSettings = createSettings({
+    dir,
+    defaults: {
+      selfCheckEvery: selfCheckEveryDefault,
+      soulMaxChars: maxChars,
+      userBudget,
+      playbookBudget,
+      memoryBudget,
+    },
+  })
+
   const panel = { route: null, hits: 0 }
 
   const memory = memoryEnabled
-    ? createMemory({ dir, order: memoryOrder, userBudget, playbookBudget, memoryBudget, warnAt, criticalAt, panel })
+    ? createMemory({
+      dir,
+      order: memoryOrder,
+      userBudget,
+      playbookBudget,
+      memoryBudget,
+      getSettings: () => runtimeSettings.read(),
+      warnAt,
+      criticalAt,
+      panel,
+    })
     : null
   const soul = soulEnabled
     ? createSoul({
       file: soulFile,
       order: soulOrder,
       maxChars,
+      getMaxChars: () => runtimeSettings.read().soulMaxChars,
       panel,
       onSource: memory ? memory.writeReference : undefined,
     })
     : null
+
+  // ── 周期自检：每 N 轮用户输入的那一步，追加一条一次性 system-reminder ──
+  // 只提醒模型「回看并决定是否 save」，不自动写、不整理、不弹窗；轮数来自 pre-step 的 turn。
+  ctx.on('agent/pre-step', async (payload, next) => {
+    const decision = await next()
+    try {
+      const signal = payload && payload.signal
+      if (!decision || decision.kind === 'reject' || (signal && signal.aborted) || memory === null) return decision
+      const interval = runtimeSettings.read().selfCheckEvery
+      const turn = payload && payload.turn
+      if (!interval || !Number.isFinite(turn) || turn <= 0 || turn % interval !== 0) return decision
+      const messages = Array.isArray(decision.messages) ? decision.messages : []
+      const hasUserInput = messages.some(message => message && message.source && message.source.kind === 'user')
+      if (!hasUserInput) return decision
+      if (messages.some(message => message && message.source && message.source.kind === SELF_CHECK_KIND)) return decision
+      return { ...decision, messages: messages.concat(selfCheckMessage(SELF_CHECK_TEXT)) }
+    } catch (error) {
+      console.error('[soul-memory] 自检注入失败', error)
+      return decision
+    }
+  })
+
+  // ── 设置与「开新对话整理记忆」的宿主路由 ──────────────────────────
+  const settingsView = () => ({
+    ok: true,
+    file: runtimeSettings.file,
+    settings: runtimeSettings.read(),
+    defaults: runtimeSettings.defaults,
+    limits: SETTING_LIMITS,
+  })
+  const settingsHandlers = {
+    state(req, res) {
+      if (!guardLoopback(req, res)) return
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        sendJson(res, 405, { ok: false, error: 'method not allowed' })
+        return
+      }
+      sendJson(res, 200, settingsView())
+    },
+    async save(req, res) {
+      if (!guardLoopback(req, res)) return
+      if (req.method !== 'POST') {
+        sendJson(res, 405, { ok: false, error: 'method not allowed' })
+        return
+      }
+      try {
+        const payload = JSON.parse(await readBody(req, 20000))
+        const patch = payload && typeof payload === 'object' ? payload : {}
+        const source = patch.settings && typeof patch.settings === 'object' ? patch.settings : patch
+        const picked = {}
+        for (const field of SETTING_FIELDS) {
+          if (field in source) picked[field] = source[field]
+        }
+        runtimeSettings.update(picked)
+        sendJson(res, 200, settingsView())
+      } catch (error) {
+        const reason = error && error.message ? error.message : String(error)
+        sendJson(res, 400, { ok: false, error: reason })
+      }
+    },
+  }
+  const tidyHandlers = {
+    async create(req, res) {
+      if (!guardLoopback(req, res)) return
+      if (req.method !== 'POST') {
+        sendJson(res, 405, { ok: false, error: 'method not allowed' })
+        return
+      }
+      try {
+        const controller = ctx.get('sessionController')
+        if (!controller || typeof controller.create !== 'function' || typeof controller.prompt !== 'function') {
+          sendJson(res, 503, { ok: false, error: '当前宿主没有 sessionController 服务，无法新开对话' })
+          return
+        }
+        const created = await controller.create({})
+        const sessionId = created && created.sessionId
+        if (!sessionId) throw new Error('宿主没有返回新会话 id')
+        const signal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+          ? AbortSignal.timeout(20000)
+          : undefined
+        await controller.prompt({
+          requestId: randomUUID(),
+          sessionId,
+          mode: 'queue',
+          content: [{ type: 'text', text: TIDY_PROMPT }],
+        }, signal)
+        sendJson(res, 200, { ok: true, sessionId })
+      } catch (error) {
+        const reason = error && error.message ? error.message : String(error)
+        sendJson(res, 500, { ok: false, error: '开新对话失败：' + reason })
+      }
+    },
+  }
 
   // ── 侧栏面板的宿主路由 ──────────────────────────────────────────
   const web = ctx.get('webServer')
@@ -262,6 +404,12 @@ export function apply(ctx, config = {}) {
     const table = [
       ...(soul ? soul.routes() : []),
       ...(memory ? memory.routes() : []),
+      ['/api/memory/settings', settingsHandlers.state],
+      ['/memory/settings', settingsHandlers.state],
+      ['/api/memory/settings/save', settingsHandlers.save],
+      ['/memory/settings/save', settingsHandlers.save],
+      ['/api/memory/tidy', tidyHandlers.create],
+      ['/memory/tidy', tidyHandlers.create],
     ]
     for (const [path, handler] of table) {
       try {
